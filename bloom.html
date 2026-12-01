@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>lily · let it bloom</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hint {
+    position: fixed;
+    bottom: 18px;
+    width: 100%;
+    text-align: center;
+    font: 12px "Courier New", monospace;
+    color: #ffcc33;
+    opacity: 0;
+    transition: opacity 1.5s;
+    pointer-events: none;
+    letter-spacing: 2px;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">tap to let it bloom again</div>
+<script>
+/*
+  A lily made of text that blooms open.
+
+  How it works (short version):
+  1. The screen is split into a grid of small "cells", one character per cell.
+  2. Every frame, for each cell we ask: "is this point inside one of the 6 petals?"
+     Each petal is a pointed leaf shape described with simple trig (sin / cos).
+  3. If yes, we draw a letter from the phrase there, coloured red near the
+     centre and yellow near the petal tips.
+  4. The "bloom" is just animating each petal's angle and length over time:
+     closed bud (all petals pointing up) -> fully open star.
+  5. A blurred copy of the frame is drawn underneath to make it glow.
+
+  Tip: add ?text=your-words to the URL to change the phrase.
+*/
+const params  = new URLSearchParams(location.search);
+const PHRASE  = (params.get("text") || "lily-let-it-bloom") + "-";
+
+const canvas  = document.getElementById("c");
+const ctx     = canvas.getContext("2d");
+const layer   = document.createElement("canvas");      // sharp text layer
+const lctx    = layer.getContext("2d");
+const hint    = document.getElementById("hint");
+
+let W, H, DPR, CW, CH, cols, rows, cx, cy, SIZE;
+const PETALS = 6;
+const BLOOM_TIME = 6.0;          // seconds for the flower to fully open
+let start = performance.now();
+let particles = [];
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  for (const c of [canvas, layer]) { c.width = W * DPR; c.height = H * DPR; }
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  lctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  SIZE = Math.min(W * (W < 600 ? 0.9 : 1), H * 1.15) * 0.46;            // flower radius in px
+  const font = Math.max(6, Math.round(SIZE / 38)); // font scales with flower
+  CW = font * 0.62;                                // monospace char width
+  CH = font * 1.0;                                 // line height
+  cols = Math.ceil(W / CW);
+  rows = Math.ceil(H / CH);
+  cx = W / 2;
+  cy = H * 0.55;
+  lctx.font = `bold ${font}px "Courier New", monospace`;
+  lctx.textBaseline = "middle";
+  lctx.textAlign = "center";
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---------- helpers ----------
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lerp  = (a, b, t) => a + (b - a) * t;
+// ease that slightly overshoots, like a petal springing open
+const easeOutBack = t => { const c = 1.4; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+const easeInOut   = t => t * t * (3 - 2 * t);
+
+// colour: deep red (centre) -> orange -> yellow (tips)
+function petalColor(s, edge, flicker) {
+  // mostly red; only the tips and edges turn yellow
+  const t = clamp(Math.pow(s, 3) * 1.1 + Math.pow(edge, 3) * 0.45);
+  const r = 255;
+  const g = Math.round(lerp(18, 230, t) * flicker);
+  const b = Math.round(lerp(0, 60, t * t));
+  return `rgb(${r},${g},${b})`;
+}
+
+// Build the 6 petals for bloom progress p (0 = bud, 1 = open)
+function petalsAt(p, time) {
+  const list = [];
+  const sway = Math.sin(time * 0.6) * 0.04 * clamp(p);
+  for (let k = 0; k < PETALS; k++) {
+    const outer = k % 2 === 0;                     // 3 outer + 3 inner petals
+    const openAngle = -Math.PI / 2 + k * (Math.PI * 2 / PETALS) + 0.25 + sway;
+    // in the bud every petal points almost straight up, slightly fanned
+    const budAngle  = -Math.PI / 2 + (k - 2.5) * 0.07;
+    const a   = lerp(budAngle, openAngle, p);
+    const len = SIZE * lerp(0.42, outer ? 1.0 : 0.88, clamp(p, 0, 1.2));
+    const wid = SIZE * lerp(0.07, outer ? 0.2 : 0.17, clamp(p, 0, 1.2));
+    const curl = lerp(0, outer ? 0.22 : -0.18, clamp(p));   // tips bend
+    list.push({ a, cos: Math.cos(a), sin: Math.sin(a), len, wid, curl, outer, k });
+  }
+  return list;
+}
+
+// Is point (x, y) (relative to flower centre) inside a petal?
+// Returns {depth, s, edge} for the best petal, or null.
+function hitPetals(x, y, petals, time) {
+  let best = null;
+  for (const P of petals) {
+    const u = x * P.cos + y * P.sin;               // distance along petal
+    if (u <= 0 || u >= P.len) continue;
+    let v = -x * P.sin + y * P.cos;                // distance across petal
+    const s = u / P.len;                           // 0 at centre, 1 at tip
+    v -= P.curl * P.len * s * s;                   // bend the tip
+    // pointed leaf shape, widest around 40% of the length
+    let half = P.wid * Math.pow(Math.sin(Math.PI * Math.pow(s, 0.75)), 0.85);
+    half *= 1 + 0.07 * Math.sin(s * 22 + time * 2 + P.k); // wavy edges
+    const av = Math.abs(v);
+    if (av >= half) continue;
+    const edge = av / half;
+    // inner petals sit "on top" (they are drawn over outer ones)
+    const depth = (1 - edge) + (P.outer ? 0 : 0.6);
+    if (!best || depth > best.depth) best = { depth, s, edge, outer: P.outer };
+  }
+  return best;
+}
+
+// ---------- particles (letters floating away) ----------
+function spawnParticle(x, y, strength) {
+  particles.push({
+    x, y,
+    vx: (Math.random() - 0.5) * 25,
+    vy: -20 - Math.random() * 45 * strength,
+    life: 0,
+    max: 2.5 + Math.random() * 3.5,
+    ch: PHRASE[Math.floor(Math.random() * (PHRASE.length - 1))],
+  });
+}
+
+// ---------- main loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const time = (now - start) / 1000;
+  const raw = clamp((time - 0.6) / BLOOM_TIME, 0, 1);
+  const p = raw < 1 ? easeOutBack(easeInOut(raw)) : 1 + 0.015 * Math.sin((time - 0.6 - BLOOM_TIME) * 1.2);
+  const appear = clamp(time / 0.8);                // fade-in of the bud
+
+  const petals = petalsAt(p, time);
+  lctx.clearRect(0, 0, W, H);
+
+  const squash = 0.82;                             // tilt the flower a little
+  const reach = SIZE * 1.35;
+  const c0 = Math.max(0, Math.floor((cx - reach) / CW)), c1 = Math.min(cols, Math.ceil((cx + reach) / CW));
+  const r0 = Math.max(0, Math.floor((cy - reach) / CH)), r1 = Math.min(rows, Math.ceil((cy + reach) / CH));
+
+  for (let r = r0; r < r1; r++) {
+    const py = r * CH + CH / 2;
+    const y = (py - cy) / squash;
+    for (let c = c0; c < c1; c++) {
+      const px = c * CW + CW / 2;
+      const x = px - cx;
+      const hit = hitPetals(x, y, petals, time);
+      if (!hit) continue;
+
+      // the phrase runs left-to-right along each row, shifted per row
+      const ch = PHRASE[(c + r * 5) % PHRASE.length];
+      const flicker = 0.85 + 0.15 * Math.sin(time * 3 + c * 0.7 + r * 1.3);
+      // fade edges in softly as they open
+      const alpha = appear * clamp(1.4 - hit.edge * 0.6) * (hit.outer ? 0.9 : 1);
+      lctx.globalAlpha = alpha;
+      lctx.fillStyle = petalColor(hit.s, hit.edge, flicker);
+      lctx.fillText(ch, px, py);
+
+      // letters break off the tips once the flower is open
+      if (hit.s > 0.8 && Math.random() < 0.0009 * p * p) spawnParticle(px, py, p);
+    }
+  }
+
+  // ---------- stamens: lines of letters rising from the centre ----------
+  const stamenGrow = clamp((p - 0.35) / 0.65);
+  if (stamenGrow > 0) {
+    for (let i = 0; i < 6; i++) {
+      const a = -Math.PI / 2 + (i - 2.5) * 0.22 + Math.sin(time * 0.8 + i) * 0.04;
+      const L = SIZE * (0.55 + 0.12 * Math.sin(i * 2.1)) * stamenGrow;
+      const steps = Math.floor(L / CH);
+      lctx.globalAlpha = 0.9 * appear;
+      for (let j = 2; j < steps; j++) {
+        const d = j * CH;
+        const bend = Math.sin(j / steps * Math.PI) * 6 * (i - 2.5);
+        const sx = cx + Math.cos(a) * d + bend;
+        const sy = cy + Math.sin(a) * d * squash;
+        lctx.fillStyle = j / steps > 0.6 ? "#ffd84a" : "#ff8a1f";
+        lctx.fillText(PHRASE[(j + i) % PHRASE.length], sx, sy);
+      }
+      // anther: a small glowing square at the end
+      const ex = cx + Math.cos(a) * L + Math.sin(Math.PI) * 0, ey = cy + Math.sin(a) * L * squash;
+      lctx.globalAlpha = stamenGrow;
+      lctx.fillStyle = "#fff07a";
+      const sz = CW * 0.9;
+      lctx.fillRect(ex - sz / 2, ey - sz / 2, sz, sz);
+      if (Math.random() < 0.02 * stamenGrow) spawnParticle(ex, ey, 1);
+    }
+  }
+
+  // ---------- update + draw particles ----------
+  for (const q of particles) {
+    q.life += dt;
+    q.x += q.vx * dt + Math.sin(q.life * 2 + q.y * 0.05) * 0.3;
+    q.y += q.vy * dt;
+    q.vy *= 0.995;
+    const f = 1 - q.life / q.max;
+    lctx.globalAlpha = clamp(f) * 0.95;
+    lctx.fillStyle = f > 0.5 ? "#ffe35a" : "#ffb020";
+    lctx.fillText(q.ch, q.x, q.y);
+  }
+  particles = particles.filter(q => q.life < q.max);
+  lctx.globalAlpha = 1;
+
+  // ---------- compose: blurred glow underneath, sharp text on top ----------
+  ctx.globalCompositeOperation = "source-over";
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = "lighter";
+  ctx.filter = `blur(${Math.round(SIZE / 14)}px)`;
+  ctx.globalAlpha = 1;
+  ctx.drawImage(layer, 0, 0, W, H);
+  ctx.drawImage(layer, 0, 0, W, H);
+  ctx.filter = `blur(${Math.round(SIZE / 70)}px)`;
+  ctx.drawImage(layer, 0, 0, W, H);
+  ctx.filter = "none";
+  ctx.globalAlpha = 1;
+  ctx.drawImage(layer, 0, 0, W, H);
+  ctx.globalCompositeOperation = "source-over";
+
+  hint.style.opacity = raw >= 1 ? 0.6 : 0;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// tap / click to replay the bloom
+function replay() { start = performance.now(); particles = []; }
+window.addEventListener("click", replay);
+window.addEventListener("keydown", e => { if (e.key === " " || e.key === "Enter") replay(); });
+</script>
+</body>
+</html>
