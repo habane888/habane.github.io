@@ -20,7 +20,7 @@
     width: 100%;
     text-align: center;
     font: 12px "Courier New", monospace;
-    color: #ffcc33;
+    color: #ffb7c5;
     opacity: 0;
     transition: opacity 1.5s;
     pointer-events: none;
@@ -33,17 +33,16 @@
 <div id="hint">tap to let it bloom again</div>
 <script>
 /*
-  A lily made of text that blooms open.
+  A lily made of text that blooms, turns around, and becomes a sakura tree.
 
-  How it works (short version):
-  1. The screen is split into a grid of small "cells", one character per cell.
-  2. Every frame, for each cell we ask: "is this point inside one of the 6 petals?"
-     Each petal is a pointed leaf shape described with simple trig (sin / cos).
-  3. If yes, we draw a letter from the phrase there, coloured red near the
-     centre and yellow near the petal tips.
-  4. The "bloom" is just animating each petal's angle and length over time:
-     closed bud (all petals pointing up) -> fully open star.
-  5. A blurred copy of the frame is drawn underneath to make it glow.
+  The story, in four acts:
+  1. BLOOM  – a closed bud opens into a glowing lily (petal angles + lengths animate).
+  2. TURN   – the flower spins around like a coin and floats up.
+              (We squeeze the x-axis by cos(angle) — that's how a 3D spin looks in 2D.)
+  3. GROW   – a trunk of letters grows from the ground, branch by branch.
+  4. BECOME – every letter of the flower peels off and flies along a curved path
+              to a branch tip, turning pink: the sakura blossoms.
+  Then petals keep drifting down in the wind. Tap to start again.
 
   Tip: add ?text=your-words to the URL to change the phrase.
 */
@@ -56,11 +55,46 @@ const layer   = document.createElement("canvas");      // sharp text layer
 const lctx    = layer.getContext("2d");
 const hint    = document.getElementById("hint");
 
+// ---------- timeline (seconds) ----------
+const T_OPEN   = 0.6;   // bud starts opening
+const BLOOM    = 6.0;   // how long the opening takes
+const T_SPIN   = 8.0;   // flower starts turning around
+const SPIN     = 3.2;   // one full turn
+const T_TREE   = 10.6;  // trunk starts growing
+const D_STEP   = 0.34;  // delay between branch levels
+const D_GROW   = 0.5;   // time for one branch to grow
+const T_MORPH  = T_SPIN + SPIN;   // letters start flying to the tree
+let   T_DONE   = 16;    // everything has arrived (computed later)
+
 let W, H, DPR, CW, CH, cols, rows, cx, cy, SIZE;
 const PETALS = 6;
-const BLOOM_TIME = 6.0;          // seconds for the flower to fully open
+const SQUASH = 0.82;                 // tilt the flower a little
 let start = performance.now();
-let particles = [];
+let sparks = [];                     // yellow letters rising from the flower
+let falling = [];                    // sakura petals drifting down
+let tree = null, morph = null;
+
+// ---------- helpers ----------
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lerp  = (a, b, t) => a + (b - a) * t;
+const easeOutBack  = t => { const c = 1.4; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+const easeInOut    = t => t * t * (3 - 2 * t);
+const easeInOutCub = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+const easeOutCub   = t => 1 - Math.pow(1 - t, 3);
+const rgb = c => `rgb(${c[0] | 0},${c[1] | 0},${c[2] | 0})`;
+const mix = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+
+// small seeded random generator, so the tree has the same shape every time
+function rng(seed) {
+  return () => {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const SAKURA = [[255, 120, 170], [255, 150, 190], [235, 85, 145], [255, 175, 200], [255, 205, 222]];
 
 function resize() {
   DPR = Math.min(window.devicePixelRatio || 1, 2);
@@ -69,8 +103,8 @@ function resize() {
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   lctx.setTransform(DPR, 0, 0, DPR, 0, 0);
 
-  SIZE = Math.min(W * (W < 600 ? 0.9 : 1), H * 1.15) * 0.46;            // flower radius in px
-  const font = Math.max(6, Math.round(SIZE / 38)); // font scales with flower
+  SIZE = Math.min(W * (W < 600 ? 0.9 : 1), H * 1.15) * 0.46;   // flower radius in px
+  const font = Math.max(6, Math.round(SIZE / 38));
   CW = font * 0.62;                                // monospace char width
   CH = font * 1.0;                                 // line height
   cols = Math.ceil(W / CW);
@@ -80,183 +114,401 @@ function resize() {
   lctx.font = `bold ${font}px "Courier New", monospace`;
   lctx.textBaseline = "middle";
   lctx.textAlign = "center";
+  tree = buildTree();
+  morph = null;                                    // rebuilt on demand
 }
-window.addEventListener("resize", resize);
-resize();
 
-// ---------- helpers ----------
-const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
-const lerp  = (a, b, t) => a + (b - a) * t;
-// ease that slightly overshoots, like a petal springing open
-const easeOutBack = t => { const c = 1.4; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
-const easeInOut   = t => t * t * (3 - 2 * t);
-
-// colour: deep red (centre) -> orange -> yellow (tips)
-function petalColor(s, edge, flicker) {
-  // mostly red; only the tips and edges turn yellow
+// =====================================================================
+//  THE FLOWER
+// =====================================================================
+// colour: deep red (centre) -> yellow (tips); `pink` blends toward sakura
+function petalColor(s, edge, flicker, pink) {
   const t = clamp(Math.pow(s, 3) * 1.1 + Math.pow(edge, 3) * 0.45);
-  const r = 255;
-  const g = Math.round(lerp(18, 230, t) * flicker);
-  const b = Math.round(lerp(0, 60, t * t));
-  return `rgb(${r},${g},${b})`;
+  const c = [255, lerp(18, 230, t) * flicker, lerp(0, 60, t * t)];
+  return pink > 0 ? mix(c, [255, lerp(90, 200, t), lerp(130, 215, t)], pink) : c;
 }
 
-// Build the 6 petals for bloom progress p (0 = bud, 1 = open)
 function petalsAt(p, time) {
   const list = [];
   const sway = Math.sin(time * 0.6) * 0.04 * clamp(p);
   for (let k = 0; k < PETALS; k++) {
-    const outer = k % 2 === 0;                     // 3 outer + 3 inner petals
+    const outer = k % 2 === 0;
     const openAngle = -Math.PI / 2 + k * (Math.PI * 2 / PETALS) + 0.25 + sway;
-    // in the bud every petal points almost straight up, slightly fanned
     const budAngle  = -Math.PI / 2 + (k - 2.5) * 0.07;
     const a   = lerp(budAngle, openAngle, p);
     const len = SIZE * lerp(0.42, outer ? 1.0 : 0.88, clamp(p, 0, 1.2));
     const wid = SIZE * lerp(0.07, outer ? 0.2 : 0.17, clamp(p, 0, 1.2));
-    const curl = lerp(0, outer ? 0.22 : -0.18, clamp(p));   // tips bend
+    const curl = lerp(0, outer ? 0.22 : -0.18, clamp(p));
     list.push({ a, cos: Math.cos(a), sin: Math.sin(a), len, wid, curl, outer, k });
   }
   return list;
 }
 
-// Is point (x, y) (relative to flower centre) inside a petal?
-// Returns {depth, s, edge} for the best petal, or null.
 function hitPetals(x, y, petals, time) {
   let best = null;
   for (const P of petals) {
     const u = x * P.cos + y * P.sin;               // distance along petal
     if (u <= 0 || u >= P.len) continue;
     let v = -x * P.sin + y * P.cos;                // distance across petal
-    const s = u / P.len;                           // 0 at centre, 1 at tip
+    const s = u / P.len;
     v -= P.curl * P.len * s * s;                   // bend the tip
-    // pointed leaf shape, widest around 40% of the length
     let half = P.wid * Math.pow(Math.sin(Math.PI * Math.pow(s, 0.75)), 0.85);
-    half *= 1 + 0.07 * Math.sin(s * 22 + time * 2 + P.k); // wavy edges
+    half *= 1 + 0.07 * Math.sin(s * 22 + time * 2 + P.k);
     const av = Math.abs(v);
     if (av >= half) continue;
     const edge = av / half;
-    // inner petals sit "on top" (they are drawn over outer ones)
     const depth = (1 - edge) + (P.outer ? 0 : 0.6);
     if (!best || depth > best.depth) best = { depth, s, edge, outer: P.outer };
   }
   return best;
 }
 
-// ---------- particles (letters floating away) ----------
-function spawnParticle(x, y, strength) {
-  particles.push({
-    x, y,
-    vx: (Math.random() - 0.5) * 25,
-    vy: -20 - Math.random() * 45 * strength,
-    life: 0,
-    max: 2.5 + Math.random() * 3.5,
+// Where the flower is and how it is turned at a given time
+function flowerPose(time) {
+  const spin = easeInOutCub(clamp((time - T_SPIN) / SPIN));
+  const lift = easeInOutCub(clamp((time - T_SPIN - 0.3) / (SPIN - 0.3)));
+  return {
+    cos: Math.cos(spin * Math.PI * 2),             // the "coin flip" squeeze
+    x: cx,
+    y: lerp(cy, tree.canopyY, lift),               // float up to where the crown will be
+    scale: lerp(1, tree.flowerScale, lift),
+    pink: Math.max(0, -Math.cos(spin * Math.PI * 2)) * 0.7 + lift * 0.35, // back side is pink
+  };
+}
+
+// Draws the flower (or, with collect=true, returns every letter of it)
+function drawFlower(p, time, pose, alpha, collect) {
+  const out = collect ? [] : null;
+  const petals = petalsAt(p, time);
+  const cosT = pose.cos;
+  if (Math.abs(cosT) < 0.03) return out;           // edge-on: invisible for a moment
+  const reach = SIZE * 1.35 * pose.scale;
+  const c0 = Math.max(0, Math.floor((pose.x - reach) / CW)), c1 = Math.min(cols, Math.ceil((pose.x + reach) / CW));
+  const r0 = Math.max(0, Math.floor((pose.y - reach) / CH)), r1 = Math.min(rows, Math.ceil((pose.y + reach) / CH));
+
+  for (let r = r0; r < r1; r++) {
+    const py = r * CH + CH / 2;
+    const y = (py - pose.y) / (SQUASH * pose.scale);
+    for (let c = c0; c < c1; c++) {
+      const px = c * CW + CW / 2;
+      const x = (px - pose.x) / (cosT * pose.scale);   // undo the spin squeeze
+      const hit = hitPetals(x, y, petals, time);
+      if (!hit) continue;
+      const ch = PHRASE[(c + r * 5) % PHRASE.length];
+      const flicker = 0.85 + 0.15 * Math.sin(time * 3 + c * 0.7 + r * 1.3);
+      const col = petalColor(hit.s, hit.edge, flicker, pose.pink);
+      const a = alpha * clamp(1.4 - hit.edge * 0.6) * (hit.outer ? 0.9 : 1);
+      if (collect) { out.push({ x: px, y: py, ch, col, a }); continue; }
+      lctx.globalAlpha = a;
+      lctx.fillStyle = rgb(col);
+      lctx.fillText(ch, px, py);
+      if (time < T_SPIN && hit.s > 0.8 && Math.random() < 0.0009 * p * p) spark(px, py, p);
+    }
+  }
+
+  // stamens: lines of letters rising from the centre
+  const grow = clamp((p - 0.35) / 0.65);
+  if (grow > 0 && !collect) {
+    for (let i = 0; i < 6; i++) {
+      const a = -Math.PI / 2 + (i - 2.5) * 0.22 + Math.sin(time * 0.8 + i) * 0.04;
+      const L = SIZE * (0.55 + 0.12 * Math.sin(i * 2.1)) * grow;
+      const steps = Math.floor(L / CH);
+      const X = (dx) => pose.x + dx * pose.scale * cosT;
+      const Y = (dy) => pose.y + dy * pose.scale * SQUASH;
+      lctx.globalAlpha = 0.9 * alpha;
+      for (let j = 2; j < steps; j++) {
+        const d = j * CH;
+        const bend = Math.sin(j / steps * Math.PI) * 6 * (i - 2.5);
+        lctx.fillStyle = rgb(mix(j / steps > 0.6 ? [255, 216, 74] : [255, 138, 31], [255, 190, 210], pose.pink));
+        lctx.fillText(PHRASE[(j + i) % PHRASE.length], X(Math.cos(a) * d + bend), Y(Math.sin(a) * d));
+      }
+      const ex = X(Math.cos(a) * L), ey = Y(Math.sin(a) * L);
+      const sz = CW * 0.9 * pose.scale;
+      lctx.globalAlpha = grow * alpha;
+      lctx.fillStyle = "#fff07a";
+      lctx.fillRect(ex - sz * Math.abs(cosT) / 2, ey - sz / 2, sz * Math.abs(cosT), sz);
+      if (time < T_SPIN && Math.random() < 0.02 * grow) spark(ex, ey, 1);
+    }
+  }
+  return out;
+}
+
+function spark(x, y, strength) {
+  sparks.push({
+    x, y, vx: (Math.random() - 0.5) * 25, vy: -20 - Math.random() * 45 * strength,
+    life: 0, max: 2.5 + Math.random() * 3.5,
     ch: PHRASE[Math.floor(Math.random() * (PHRASE.length - 1))],
   });
 }
 
-// ---------- main loop ----------
+// =====================================================================
+//  THE SAKURA TREE
+// =====================================================================
+const MAX_DEPTH = 6;
+
+function buildTree() {
+  const R = rng(+(params.get("seed") || 3));
+  const portrait = W < H;
+  const segs = [];
+  // 1) make the branch skeleton (lengths in "units", scaled later)
+  function grow(parent, angleRel, len, width, depth) {
+    const s = { parent, angleRel, len, width, depth, kids: [], id: segs.length };
+    segs.push(s);
+    // some small branches stop early, which makes the crown look natural
+    const stop = depth >= 3 && R() < 0.12 * (depth - 2);
+    if (depth < MAX_DEPTH && !stop) {
+      const n = depth === 0 ? 2 : (R() < 0.35 ? 3 : 2);
+      // low branches spread wide (sakura crowns are broad), high ones less
+      const spread = (portrait ? 0.62 : 0.8) * (depth <= 1 ? 1.15 : 0.85);
+      for (let i = 0; i < n; i++) {
+        const a = spread * (i - (n - 1) / 2) * (0.7 + R() * 0.6) + (R() - 0.5) * 0.35;
+        const ratio = depth === 0 ? 0.55 + R() * 0.1 : 0.62 + R() * 0.25;
+        s.kids.push(grow(s, a, len * ratio, width * 0.6, depth + 1));
+      }
+    }
+    return s;
+  }
+  const root = grow(null, (R() - 0.5) * 0.08, 100, 1, 0);
+
+  // 2) measure it, then scale it to fit the screen
+  const pts = [];
+  (function walk(s, x, y, ang) {
+    const a = ang + s.angleRel;
+    const ex = x + Math.cos(a) * s.len, ey = y + Math.sin(a) * s.len;
+    pts.push([ex, ey]);
+    s.kids.forEach(k => walk(k, ex, ey, a));
+  })(root, 0, 0, -Math.PI / 2);
+  const minX = Math.min(...pts.map(p => p[0])), maxX = Math.max(...pts.map(p => p[0]));
+  const minY = Math.min(...pts.map(p => p[1]));
+  const k = Math.min((W * 0.8) / (maxX - minX), (H * 0.72) / -minY);
+  segs.forEach(s => s.len *= k);
+  const trunkW = clamp(Math.round(SIZE / 45), 3, 7) * CW;
+  segs.forEach(s => s.width *= trunkW);
+
+  // 3) blossom clusters at the branch tips
+  const spacing = CW * 1.45;
+  const blossoms = [];
+  segs.forEach(s => {
+    const tip = s.kids.length === 0;
+    if (!tip && s.depth < MAX_DEPTH - 1) return;
+    const n = tip ? 14 + Math.floor(R() * 14) : 5 + Math.floor(R() * 5);
+    for (let j = 0; j < n; j++) {
+      const r = spacing * Math.sqrt(j + 0.5) * 0.75, a = j * 2.39996 + R();
+      blossoms.push({
+        seg: s,
+        ox: Math.cos(a) * r, oy: Math.sin(a) * r * 0.85,
+        ch: PHRASE[(j + s.id) % PHRASE.length],
+        col: SAKURA[Math.floor(R() * SAKURA.length)],
+        phase: R() * 6.28,
+      });
+    }
+  });
+
+  const baseX = cx - ((minX + maxX) / 2) * k;
+  const baseY = H * 0.96;
+  return {
+    segs, root, blossoms, baseX, baseY,
+    canopyY: baseY + minY * k * 0.62,
+    flowerScale: portrait ? 0.7 : 0.6,
+  };
+}
+
+// branch-level timing: when does a branch at this depth start / finish growing
+const growStart = d => T_TREE + d * D_STEP;
+const growEnd   = d => growStart(d) + D_GROW;
+
+// work out where every branch is right now (growth + wind sway)
+function poseTree(time) {
+  const segs = tree.segs;
+  (function walk(s, x, y, ang) {
+    const sway = Math.sin(time * 0.9 + s.depth * 0.6) * 0.018 * s.depth
+               + Math.sin(time * 2.1 + s.id) * 0.006 * s.depth;
+    const a = ang + s.angleRel + sway;
+    const g = easeOutCub(clamp((time - growStart(s.depth)) / D_GROW));
+    s.x0 = x; s.y0 = y; s.a = a; s.g = g;
+    s.x1 = x + Math.cos(a) * s.len * g;
+    s.y1 = y + Math.sin(a) * s.len * g;
+    s.kids.forEach(k => walk(k, s.x1, s.y1, a));
+  })(tree.root, tree.baseX, tree.baseY, -Math.PI / 2);
+  return segs;
+}
+
+function drawTree(time) {
+  if (time < T_TREE) return;
+  const segs = poseTree(time);
+  for (const s of segs) {
+    if (s.g <= 0) continue;
+    const step = CH * 0.85;
+    const n = Math.floor((s.len * s.g) / step);
+    const lanes = Math.max(1, Math.round(s.width / CW));
+    const px = -Math.sin(s.a), py = Math.cos(s.a);
+    const t = s.depth / MAX_DEPTH;
+    lctx.fillStyle = rgb(mix([150, 52, 40], [235, 120, 140], t));
+    for (let l = 0; l < lanes; l++) {
+      const off = (l - (lanes - 1) / 2) * CW * 0.95;
+      for (let i = 0; i <= n; i++) {
+        const d = i * step;
+        // the newest letters at the growing tip glow brighter
+        const fresh = s.g < 1 && i > n - 3 ? 1 : 0;
+        lctx.globalAlpha = (0.55 + 0.35 * (1 - Math.abs(off) / (s.width + 1))) + fresh * 0.3;
+        lctx.fillText(
+          PHRASE[(i + l * 3 + s.id) % PHRASE.length],
+          s.x0 + Math.cos(s.a) * d + px * off,
+          s.y0 + Math.sin(s.a) * d + py * off
+        );
+      }
+    }
+  }
+}
+
+// Every flower letter gets a destination: a blossom on the tree
+function buildMorph(time) {
+  const R = rng(5);
+  const src = drawFlower(1, time, flowerPose(time), 1, true);
+  if (!src.length) return null;
+  const order = src.map((_, i) => i).sort(() => R() - 0.5);
+  const fly = tree.blossoms.map((b, i) => {
+    const s = src[order[i % order.length]];
+    const arrive = growEnd(b.seg.depth) + 0.2 + R() * 0.9;   // land after the branch exists
+    const dur = 1.6 + R() * 1.0;
+    return { b, s, delay: Math.max(R() * 0.4, arrive - dur - T_MORPH), dur, bend: (R() - 0.5) * 1.2 };
+  });
+  // letters left over turn into dust that floats away
+  const dust = order.slice(tree.blossoms.length).map(i => {
+    const s = src[i];
+    return { s, delay: R() * 1.6, vx: (R() - 0.5) * 60, vy: -10 - R() * 40, life: 1.5 + R() * 1.5 };
+  });
+  T_DONE = T_MORPH + Math.max(...fly.map(f => f.delay + f.dur)) + 0.3;
+  return { fly, dust };
+}
+
+function drawMorph(time, dt) {
+  const tm = time - T_MORPH;
+  for (const f of morph.fly) {
+    const t = clamp((tm - f.delay) / f.dur);
+    const b = f.b, seg = b.seg;
+    const tx = seg.x1 + b.ox, ty = seg.y1 + b.oy;
+    let x, y, col, ch, a;
+    if (t >= 1) {                                 // arrived: a twinkling blossom
+      x = tx; y = ty; col = b.col; ch = b.ch;
+      a = 0.6 + 0.25 * Math.sin(time * 2 + b.phase);
+      if (Math.random() < 0.00018 && falling.length < 140) drop(x, y, b.col);
+    } else {                                      // in flight along a curve
+      const e = easeInOutCub(t);
+      const sx = f.s.x, sy = f.s.y;
+      const dx = tx - sx, dy = ty - sy;
+      const mx = (sx + tx) / 2 - dy * f.bend * 0.5, my = (sy + ty) / 2 + dx * f.bend * 0.5 - Math.hypot(dx, dy) * 0.15;
+      x = (1 - e) * (1 - e) * sx + 2 * (1 - e) * e * mx + e * e * tx;
+      y = (1 - e) * (1 - e) * sy + 2 * (1 - e) * e * my + e * e * ty;
+      col = mix(f.s.col, b.col, clamp(e * 1.3));
+      ch = e < 0.5 ? f.s.ch : b.ch;
+      a = lerp(f.s.a, 0.7, e);
+    }
+    lctx.globalAlpha = a;
+    lctx.fillStyle = rgb(col);
+    lctx.fillText(ch, x, y);
+  }
+  for (const d of morph.dust) {
+    const t = tm - d.delay;
+    let x = d.s.x, y = d.s.y, a = d.s.a;
+    if (t > 0) {
+      if (t > d.life) continue;
+      x += d.vx * t; y += d.vy * t + 30 * t * t;
+      a *= 1 - t / d.life;
+    }
+    lctx.globalAlpha = a;
+    lctx.fillStyle = rgb(t > 0 ? mix(d.s.col, [255, 183, 197], clamp(t)) : d.s.col);
+    lctx.fillText(d.s.ch, x, y);
+  }
+}
+
+// a sakura petal letting go of the tree
+function drop(x, y, col) {
+  falling.push({
+    x, y, vx: 15 + Math.random() * 30, vy: 18 + Math.random() * 22,
+    rot: Math.random() * 6, vr: (Math.random() - 0.5) * 3,
+    life: 0, max: 6 + Math.random() * 5, col,
+    ch: PHRASE[Math.floor(Math.random() * (PHRASE.length - 1))],
+    ph: Math.random() * 6.28,
+  });
+}
+
+// =====================================================================
+//  MAIN LOOP
+// =====================================================================
 let last = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000); last = now;
   const time = (now - start) / 1000;
-  const raw = clamp((time - 0.6) / BLOOM_TIME, 0, 1);
-  const p = raw < 1 ? easeOutBack(easeInOut(raw)) : 1 + 0.015 * Math.sin((time - 0.6 - BLOOM_TIME) * 1.2);
-  const appear = clamp(time / 0.8);                // fade-in of the bud
-
-  const petals = petalsAt(p, time);
   lctx.clearRect(0, 0, W, H);
 
-  const squash = 0.82;                             // tilt the flower a little
-  const reach = SIZE * 1.35;
-  const c0 = Math.max(0, Math.floor((cx - reach) / CW)), c1 = Math.min(cols, Math.ceil((cx + reach) / CW));
-  const r0 = Math.max(0, Math.floor((cy - reach) / CH)), r1 = Math.min(rows, Math.ceil((cy + reach) / CH));
-
-  for (let r = r0; r < r1; r++) {
-    const py = r * CH + CH / 2;
-    const y = (py - cy) / squash;
-    for (let c = c0; c < c1; c++) {
-      const px = c * CW + CW / 2;
-      const x = px - cx;
-      const hit = hitPetals(x, y, petals, time);
-      if (!hit) continue;
-
-      // the phrase runs left-to-right along each row, shifted per row
-      const ch = PHRASE[(c + r * 5) % PHRASE.length];
-      const flicker = 0.85 + 0.15 * Math.sin(time * 3 + c * 0.7 + r * 1.3);
-      // fade edges in softly as they open
-      const alpha = appear * clamp(1.4 - hit.edge * 0.6) * (hit.outer ? 0.9 : 1);
-      lctx.globalAlpha = alpha;
-      lctx.fillStyle = petalColor(hit.s, hit.edge, flicker);
-      lctx.fillText(ch, px, py);
-
-      // letters break off the tips once the flower is open
-      if (hit.s > 0.8 && Math.random() < 0.0009 * p * p) spawnParticle(px, py, p);
+  // ----- act 1 + 2: the flower blooms and turns -----
+  if (time < T_MORPH || !morph) {
+    if (time >= T_MORPH) morph = buildMorph(time);
+    if (!morph) {
+      const raw = clamp((time - T_OPEN) / BLOOM, 0, 1);
+      const p = raw < 1 ? easeOutBack(easeInOut(raw)) : 1 + 0.015 * Math.sin((time - T_OPEN - BLOOM) * 1.2) * (1 - clamp((time - T_SPIN) / 1));
+      drawFlower(p, time, flowerPose(time), clamp(time / 0.8), false);
     }
   }
 
-  // ---------- stamens: lines of letters rising from the centre ----------
-  const stamenGrow = clamp((p - 0.35) / 0.65);
-  if (stamenGrow > 0) {
-    for (let i = 0; i < 6; i++) {
-      const a = -Math.PI / 2 + (i - 2.5) * 0.22 + Math.sin(time * 0.8 + i) * 0.04;
-      const L = SIZE * (0.55 + 0.12 * Math.sin(i * 2.1)) * stamenGrow;
-      const steps = Math.floor(L / CH);
-      lctx.globalAlpha = 0.9 * appear;
-      for (let j = 2; j < steps; j++) {
-        const d = j * CH;
-        const bend = Math.sin(j / steps * Math.PI) * 6 * (i - 2.5);
-        const sx = cx + Math.cos(a) * d + bend;
-        const sy = cy + Math.sin(a) * d * squash;
-        lctx.fillStyle = j / steps > 0.6 ? "#ffd84a" : "#ff8a1f";
-        lctx.fillText(PHRASE[(j + i) % PHRASE.length], sx, sy);
-      }
-      // anther: a small glowing square at the end
-      const ex = cx + Math.cos(a) * L + Math.sin(Math.PI) * 0, ey = cy + Math.sin(a) * L * squash;
-      lctx.globalAlpha = stamenGrow;
-      lctx.fillStyle = "#fff07a";
-      const sz = CW * 0.9;
-      lctx.fillRect(ex - sz / 2, ey - sz / 2, sz, sz);
-      if (Math.random() < 0.02 * stamenGrow) spawnParticle(ex, ey, 1);
-    }
-  }
+  // ----- act 3 + 4: the tree grows and the letters fly to it -----
+  drawTree(time);
+  if (morph) drawMorph(time, dt);
 
-  // ---------- update + draw particles ----------
-  for (const q of particles) {
+  // ----- rising sparks -----
+  for (const q of sparks) {
     q.life += dt;
     q.x += q.vx * dt + Math.sin(q.life * 2 + q.y * 0.05) * 0.3;
     q.y += q.vy * dt;
-    q.vy *= 0.995;
     const f = 1 - q.life / q.max;
     lctx.globalAlpha = clamp(f) * 0.95;
     lctx.fillStyle = f > 0.5 ? "#ffe35a" : "#ffb020";
     lctx.fillText(q.ch, q.x, q.y);
   }
-  particles = particles.filter(q => q.life < q.max);
+  sparks = sparks.filter(q => q.life < q.max);
+
+  // ----- falling sakura petals -----
+  for (const q of falling) {
+    q.life += dt;
+    q.x += (q.vx + Math.sin(q.life * 1.5 + q.ph) * 20) * dt;
+    q.y += q.vy * dt;
+    q.rot += q.vr * dt;
+    lctx.save();
+    lctx.translate(q.x, q.y);
+    lctx.rotate(q.rot);
+    lctx.globalAlpha = clamp(Math.min(q.life * 2, (q.max - q.life) / 1.5)) * 0.9;
+    lctx.fillStyle = rgb(q.col);
+    lctx.fillText(q.ch, 0, 0);
+    lctx.restore();
+  }
+  falling = falling.filter(q => q.life < q.max && q.y < H + 20);
   lctx.globalAlpha = 1;
 
-  // ---------- compose: blurred glow underneath, sharp text on top ----------
+  // ----- compose: blurred glow underneath, sharp text on top -----
   ctx.globalCompositeOperation = "source-over";
   ctx.fillStyle = "#000";
   ctx.fillRect(0, 0, W, H);
   ctx.globalCompositeOperation = "lighter";
   ctx.filter = `blur(${Math.round(SIZE / 14)}px)`;
-  ctx.globalAlpha = 1;
   ctx.drawImage(layer, 0, 0, W, H);
   ctx.drawImage(layer, 0, 0, W, H);
   ctx.filter = `blur(${Math.round(SIZE / 70)}px)`;
   ctx.drawImage(layer, 0, 0, W, H);
   ctx.filter = "none";
-  ctx.globalAlpha = 1;
   ctx.drawImage(layer, 0, 0, W, H);
   ctx.globalCompositeOperation = "source-over";
 
-  hint.style.opacity = raw >= 1 ? 0.6 : 0;
+  hint.style.opacity = morph && time > T_DONE ? 0.6 : 0;
   requestAnimationFrame(frame);
 }
+
+window.addEventListener("resize", resize);
+resize();
 requestAnimationFrame(frame);
 
-// tap / click to replay the bloom
-function replay() { start = performance.now(); particles = []; }
+// tap / click to replay everything
+function replay() { start = performance.now(); sparks = []; falling = []; morph = null; }
 window.addEventListener("click", replay);
 window.addEventListener("keydown", e => { if (e.key === " " || e.key === "Enter") replay(); });
 </script>
