@@ -13,7 +13,8 @@
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }
-  canvas { display: block; width: 100vw; height: 100vh; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  body { user-select: none; -webkit-user-select: none; }
   #hint {
     position: fixed;
     bottom: 18px;
@@ -30,7 +31,7 @@
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="hint">tap to let it bloom again</div>
+<div id="hint"></div>
 <script>
 /*
   A lily made of text that blooms, turns around, and becomes a sakura tree.
@@ -42,7 +43,13 @@
   3. GROW   – a trunk of letters grows from the ground, branch by branch.
   4. BECOME – every letter of the flower peels off and flies along a curved path
               to a branch tip, turning pink: the sakura blossoms.
-  Then petals keep drifting down in the wind. Tap to start again.
+  Then petals keep drifting down in the wind.
+
+  Play with it:
+  - drag your finger (or move the mouse) to push the blossoms and blow the petals
+  - tap while it is growing for a burst of letters
+  - tap when the tree is finished: it lets go of its petals, they fall into the
+    ember on the ground, the trunk sinks back in, and a new bud blooms
 
   Tip: add ?text=your-words to the URL to change the phrase.
 */
@@ -73,6 +80,9 @@ let start = performance.now();
 let sparks = [];                     // yellow letters rising from the flower
 let falling = [];                    // sakura petals drifting down
 let tree = null, morph = null;
+let ending = null;                   // time the tree started letting go (or null)
+const pointer = { x: -1e4, y: -1e4, vx: 0, vy: 0, down: false, moved: 0 };
+const R_PUSH = () => SIZE * 0.32;    // how far the finger pushes letters
 
 // ---------- helpers ----------
 const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
@@ -233,9 +243,10 @@ function drawFlower(p, time, pose, alpha, collect) {
   return out;
 }
 
-function spark(x, y, strength) {
+function spark(x, y, strength, col, vx, vy) {
   sparks.push({
-    x, y, vx: (Math.random() - 0.5) * 25, vy: -20 - Math.random() * 45 * strength,
+    x, y, col,
+    vx: vx ?? (Math.random() - 0.5) * 25, vy: vy ?? -20 - Math.random() * 45 * strength,
     life: 0, max: 2.5 + Math.random() * 3.5,
     ch: PHRASE[Math.floor(Math.random() * (PHRASE.length - 1))],
   });
@@ -280,7 +291,7 @@ function buildTree() {
   })(root, 0, 0, -Math.PI / 2);
   const minX = Math.min(...pts.map(p => p[0])), maxX = Math.max(...pts.map(p => p[0]));
   const minY = Math.min(...pts.map(p => p[1]));
-  const k = Math.min((W * 0.8) / (maxX - minX), (H * 0.72) / -minY);
+  const k = Math.min((W * (portrait ? 0.66 : 0.8)) / (maxX - minX), (H * 0.62) / -minY);
   segs.forEach(s => s.len *= k);
   const trunkW = clamp(Math.round(SIZE / 45), 3, 7) * CW;
   segs.forEach(s => s.width *= trunkW);
@@ -291,7 +302,7 @@ function buildTree() {
   segs.forEach(s => {
     const tip = s.kids.length === 0;
     if (!tip && s.depth < MAX_DEPTH - 1) return;
-    const n = tip ? 14 + Math.floor(R() * 14) : 5 + Math.floor(R() * 5);
+    const n = tip ? 16 + Math.floor(R() * 16) : 6 + Math.floor(R() * 5);
     for (let j = 0; j < n; j++) {
       const r = spacing * Math.sqrt(j + 0.5) * 0.75, a = j * 2.39996 + R();
       blossoms.push({
@@ -305,7 +316,7 @@ function buildTree() {
   });
 
   const baseX = cx - ((minX + maxX) / 2) * k;
-  const baseY = H * 0.96;
+  const baseY = H * 0.86;
   return {
     segs, root, blossoms, baseX, baseY,
     canopyY: baseY + minY * k * 0.62,
@@ -324,7 +335,8 @@ function poseTree(time) {
     const sway = Math.sin(time * 0.9 + s.depth * 0.6) * 0.018 * s.depth
                + Math.sin(time * 2.1 + s.id) * 0.006 * s.depth;
     const a = ang + s.angleRel + sway;
-    const g = easeOutCub(clamp((time - growStart(s.depth)) / D_GROW));
+    let g = easeOutCub(clamp((time - growStart(s.depth)) / D_GROW));
+    if (ending !== null) g *= 1 - easeInOut(clamp((time - ending - 1.3 - (MAX_DEPTH - s.depth) * 0.22) / 0.55));
     s.x0 = x; s.y0 = y; s.a = a; s.g = g;
     s.x1 = x + Math.cos(a) * s.len * g;
     s.y1 = y + Math.sin(a) * s.len * g;
@@ -371,7 +383,8 @@ function buildMorph(time) {
     const s = src[order[i % order.length]];
     const arrive = growEnd(b.seg.depth) + 0.2 + R() * 0.9;   // land after the branch exists
     const dur = 1.6 + R() * 1.0;
-    return { b, s, delay: Math.max(R() * 0.4, arrive - dur - T_MORPH), dur, bend: (R() - 0.5) * 1.2 };
+    return { b, s, delay: Math.max(R() * 0.4, arrive - dur - T_MORPH), dur, bend: (R() - 0.5) * 1.2,
+             fallDelay: R() * 1.4 + (1 - b.seg.depth / MAX_DEPTH) * 0.3, fallVx: (R() - 0.5) * 40 };
   });
   // letters left over turn into dust that floats away
   const dust = order.slice(tree.blossoms.length).map(i => {
@@ -389,9 +402,30 @@ function drawMorph(time, dt) {
     const b = f.b, seg = b.seg;
     const tx = seg.x1 + b.ox, ty = seg.y1 + b.oy;
     let x, y, col, ch, a;
+    if (ending !== null && t >= 1) {              // letting go: fall into the ember
+      if (f.fx === undefined) { f.fx = tx + (f.dx || 0); f.fy = ty + (f.dy || 0); }
+      const tau = Math.max(0, time - ending - f.fallDelay);
+      x = f.fx + Math.sin(tau * 2 + b.phase) * 12 * tau + f.fallVx * tau;
+      y = f.fy + 30 * tau + 140 * tau * tau;
+      const below = (y - tree.baseY) / 25;
+      if (below > 1) continue;
+      a = 0.75 * clamp(1 - below);
+      col = mix(b.col, [255, 110, 50], clamp(tau * 0.8));
+      ch = b.ch;
+      lctx.globalAlpha = a; lctx.fillStyle = rgb(col); lctx.fillText(ch, x, y);
+      continue;
+    }
     if (t >= 1) {                                 // arrived: a twinkling blossom
       x = tx; y = ty; col = b.col; ch = b.ch;
       a = 0.6 + 0.25 * Math.sin(time * 2 + b.phase);
+      // the finger pushes blossoms away; they spring back when it leaves
+      const ddx = x - pointer.x, ddy = y - pointer.y, dist = Math.hypot(ddx, ddy), rp = R_PUSH();
+      const push = dist < rp ? (1 - dist / rp) * rp * 0.7 : 0;
+      const pxT = push ? ddx / (dist || 1) * push : 0, pyT = push ? ddy / (dist || 1) * push : 0;
+      f.dx = lerp(f.dx || 0, pxT, 0.18); f.dy = lerp(f.dy || 0, pyT, 0.18);
+      x += f.dx; y += f.dy;
+      if (push > rp * 0.3) a = 1;
+      if (push && Math.random() < 0.004 && falling.length < 200) drop(x, y, b.col);
       if (Math.random() < 0.00018 && falling.length < 140) drop(x, y, b.col);
     } else {                                      // in flight along a curve
       const e = easeInOutCub(t);
@@ -433,6 +467,41 @@ function drop(x, y, col) {
   });
 }
 
+// a warm ember on the ground and a floor of faint letters in perspective
+function drawGround(time, on) {
+  const bx = tree.baseX, by = tree.baseY;
+  const rows = 12;
+  for (let k = 0; k < rows; k++) {
+    const t = k / (rows - 1);
+    const y = by + 6 + (H - by) * Math.pow(t, 1.4);
+    const half = W * (0.18 + 0.45 * t);
+    const step = CW * (1.1 + t * 0.6);
+    for (let x = bx - half; x <= bx + half; x += step) {
+      const fall = Math.exp(-Math.pow((x - bx) / (W * 0.28), 2));
+      const a = on * fall * (0.28 - t * 0.12) * (0.8 + 0.2 * Math.sin(time * 2 + x * 0.05 + k));
+      if (a < 0.02) continue;
+      lctx.globalAlpha = a;
+      lctx.fillStyle = "rgb(255,120,70)";
+      lctx.fillText(PHRASE[((x / step) | 0) % PHRASE.length < 0 ? 0 : ((x / step) | 0) % PHRASE.length], x, y);
+    }
+  }
+}
+
+function drawEmber(time, on, boost) {
+  const bx = tree.baseX, by = tree.baseY;
+  const r = SIZE * (0.75 + 0.05 * Math.sin(time * 1.7)) * (1 + boost * 0.3);
+  const g = ctx.createRadialGradient(bx, by, 0, bx, by, r);
+  const a = on * (0.42 + boost * 0.25);
+  g.addColorStop(0, `rgba(255,95,40,${a})`);
+  g.addColorStop(0.4, `rgba(220,50,25,${a * 0.45})`);
+  g.addColorStop(1, "rgba(120,20,10,0)");
+  ctx.save();
+  ctx.translate(bx, by); ctx.scale(1.6, 0.6); ctx.translate(-bx, -by);   // flattened, like light on a floor
+  ctx.fillStyle = g;
+  ctx.fillRect(bx - r, by - r, r * 2, r * 2);
+  ctx.restore();
+}
+
 // =====================================================================
 //  MAIN LOOP
 // =====================================================================
@@ -452,9 +521,25 @@ function frame(now) {
     }
   }
 
+  // ----- the glowing ground the tree grows from -----
+  const groundOn = clamp((time - (T_TREE - 1.8)) / 1.8) * (ending !== null ? 1 - clamp((time - ending - 3.2) / 0.8) : 1);
+  if (groundOn > 0) drawGround(time, groundOn);
+
   // ----- act 3 + 4: the tree grows and the letters fly to it -----
   drawTree(time);
   if (morph) drawMorph(time, dt);
+
+  // ----- finger trail -----
+  if (pointer.moved > 0) {
+    pointer.moved -= dt;
+    const n = Math.min(4, Math.hypot(pointer.vx, pointer.vy) / 300);
+    for (let i = 0; i < n; i++) {
+      spark(pointer.x + (Math.random() - 0.5) * 14, pointer.y + (Math.random() - 0.5) * 14, 0.3,
+            morph ? SAKURA[(Math.random() * 5) | 0] : [255, 200 + Math.random() * 50, 70],
+            pointer.vx * 0.15 + (Math.random() - 0.5) * 30, pointer.vy * 0.15 - 15);
+      sparks[sparks.length - 1].max = 0.8 + Math.random();
+    }
+  }
 
   // ----- rising sparks -----
   for (const q of sparks) {
@@ -463,7 +548,7 @@ function frame(now) {
     q.y += q.vy * dt;
     const f = 1 - q.life / q.max;
     lctx.globalAlpha = clamp(f) * 0.95;
-    lctx.fillStyle = f > 0.5 ? "#ffe35a" : "#ffb020";
+    lctx.fillStyle = q.col ? rgb(q.col) : (f > 0.5 ? "#ffe35a" : "#ffb020");
     lctx.fillText(q.ch, q.x, q.y);
   }
   sparks = sparks.filter(q => q.life < q.max);
@@ -471,6 +556,9 @@ function frame(now) {
   // ----- falling sakura petals -----
   for (const q of falling) {
     q.life += dt;
+    const pdx = q.x - pointer.x, pdy = q.y - pointer.y, pd = Math.hypot(pdx, pdy);
+    if (pd < R_PUSH() && pointer.moved > 0) { q.vx += pointer.vx * 0.04 + pdx / pd * 8; q.vy += pointer.vy * 0.04 + pdy / pd * 8; }
+    q.vx = lerp(q.vx, 22, dt * 0.5); q.vy = lerp(q.vy, 28, dt * 0.5);   // settle back to the breeze
     q.x += (q.vx + Math.sin(q.life * 1.5 + q.ph) * 20) * dt;
     q.y += q.vy * dt;
     q.rot += q.vr * dt;
@@ -490,6 +578,7 @@ function frame(now) {
   ctx.fillStyle = "#000";
   ctx.fillRect(0, 0, W, H);
   ctx.globalCompositeOperation = "lighter";
+  if (groundOn > 0) drawEmber(time, groundOn, ending !== null ? clamp((time - ending - 0.6) / 1.5) * (1 - clamp((time - ending - 2.8) / 1)) : 0);
   ctx.filter = `blur(${Math.round(SIZE / 14)}px)`;
   ctx.drawImage(layer, 0, 0, W, H);
   ctx.drawImage(layer, 0, 0, W, H);
@@ -499,7 +588,13 @@ function frame(now) {
   ctx.drawImage(layer, 0, 0, W, H);
   ctx.globalCompositeOperation = "source-over";
 
-  hint.style.opacity = morph && time > T_DONE ? 0.6 : 0;
+  // the tree has let go and sunk into the ground: a new bud
+  if (ending !== null && time - ending > 4.0) { start = performance.now(); morph = null; ending = null; }
+
+  const done = morph && time > T_DONE && ending === null;
+  const text = done ? "tap to let it bloom again" : (time < 5 ? "touch & drag to play" : "");
+  if (text) hint.textContent = text;
+  hint.style.opacity = text ? (done ? 0.65 : 0.4 * clamp(time - 0.5) * clamp(5 - time)) : 0;
   requestAnimationFrame(frame);
 }
 
@@ -507,10 +602,41 @@ window.addEventListener("resize", resize);
 resize();
 requestAnimationFrame(frame);
 
-// tap / click to replay everything
-function replay() { start = performance.now(); sparks = []; falling = []; morph = null; }
-window.addEventListener("click", replay);
-window.addEventListener("keydown", e => { if (e.key === " " || e.key === "Enter") replay(); });
+// ---------- touch / mouse ----------
+let downAt = null;
+function move(e) {
+  const now = performance.now();
+  if (pointer.t) {
+    const dtp = Math.max(8, now - pointer.t) / 1000;
+    pointer.vx = lerp(pointer.vx, (e.clientX - pointer.x) / dtp, 0.5);
+    pointer.vy = lerp(pointer.vy, (e.clientY - pointer.y) / dtp, 0.5);
+  }
+  pointer.x = e.clientX; pointer.y = e.clientY; pointer.t = now;
+  pointer.moved = 0.25;                            // "recently moving" for a quarter second
+}
+function leave() { pointer.x = pointer.y = -1e4; pointer.moved = 0; pointer.t = 0; }
+canvas.addEventListener("pointerdown", e => { downAt = { x: e.clientX, y: e.clientY, t: performance.now() }; pointer.t = 0; move(e); });
+canvas.addEventListener("pointermove", e => { if (e.pointerType === "mouse" || downAt) move(e); });
+canvas.addEventListener("pointerup", e => {
+  if (downAt && Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) < 12 && performance.now() - downAt.t < 400) tap(e.clientX, e.clientY);
+  downAt = null;
+  if (e.pointerType !== "mouse") leave();
+});
+canvas.addEventListener("pointercancel", () => { downAt = null; leave(); });
+canvas.addEventListener("pointerleave", leave);
+
+function tap(x, y) {
+  const time = (performance.now() - start) / 1000;
+  if (morph && time > T_DONE && ending === null) { ending = time; return; }   // let go, then bloom again
+  // otherwise: a little burst of letters where you tapped
+  const col = morph ? null : [255, 220, 90];
+  for (let i = 0; i < 24; i++) {
+    const a = Math.random() * Math.PI * 2, v = 60 + Math.random() * 140;
+    spark(x, y, 1, col || SAKURA[(Math.random() * 5) | 0], Math.cos(a) * v, Math.sin(a) * v);
+    sparks[sparks.length - 1].max = 0.9 + Math.random() * 0.8;
+  }
+}
+window.addEventListener("keydown", e => { if (e.key === " " || e.key === "Enter") tap(W / 2, H / 2); });
 </script>
 </body>
 </html>
